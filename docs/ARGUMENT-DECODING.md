@@ -188,7 +188,7 @@ therefore declines a truncated result and leaves the parameter unread.
 ### The seeking pass, for the rest
 
 Whatever is still unread after the sweep gets the expensive treatment: sort the remaining misses
-by position, walk a cursor forward through them, and re-read each at `GloballyConservative`, which
+by position, seek a cursor to each on every processor, and re-read them at `GloballyConservative`, which
 is not held to one thread's reading. On the beacon trace that is 287 parameters rather than 1,584,
 and it recovers 91 of them. Recovered strings go into `params` and into the `args` array capa
 matches on, so they are evidence and not just display.
@@ -207,10 +207,8 @@ That is 25 calls of 91,455 on the beacon trace. Skipping also skips `[In,Out]` s
 calls, where the caller's input really is at the call position; `DecodedArg` carries `is_out` and
 no `is_in`, so the two cannot be told apart here, and a missing parameter beats a stale one.
 
-The pass polls the host's cancellation predicate on every iteration rather than on the sweep's
-interval. The sweep's interval is sized for the millions of call/return events it sees; this loop
-runs over a few hundred misses, so any interval wider than one would fire at the first miss and
-never again. It is also the seek-bound part of extraction, which makes it the part a host most
+The pass polls the host's cancellation predicate as each miss is settled, rather than only on the
+50 ms interval used while a replay runs. It is also the seek-bound part of extraction, which makes it the part a host most
 wants to be able to stop -- and a cancel here returns `Cancelled`, the same as one during the
 sweep, because `ttdcapa.h` promises a cancelled pass produces no output and a report silently
 missing some of its strings is not a report anyone asked for.

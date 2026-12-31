@@ -230,7 +230,7 @@ typedef struct ttdcapa_scan_code_options {
     int reserved0;
 
     /* Non-zero: leave the sample's own module images alone, watching only the regions the
-     * discovery providers turn up (allocations, section views, protection changes).
+     * program created at runtime (allocations, section views, protection changes).
      *
      * The default (0) also watches the main executable and every module loaded from outside
      * the Windows directories, because a packer that unpacks *in place* -- UPX and most of its

@@ -12,6 +12,9 @@
     <ClCompile Include="src\log.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="src\parallelreplay.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="src\ttd_pe_utils.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -24,9 +27,6 @@
     <ClCompile Include="src\win32meta.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="src\codescan\CallCapturer.cpp">
-      <Filter>Source Files\codescan</Filter>
-    </ClCompile>
     <ClCompile Include="src\codescan\CodeHits.cpp">
       <Filter>Source Files\codescan</Filter>
     </ClCompile>
@@ -36,19 +36,10 @@
     <ClCompile Include="src\codescan\DiscoveryPass.cpp">
       <Filter>Source Files\codescan</Filter>
     </ClCompile>
-    <ClCompile Include="src\codescan\OutParams.cpp">
-      <Filter>Source Files\codescan</Filter>
-    </ClCompile>
     <ClCompile Include="src\codescan\Region.cpp">
       <Filter>Source Files\codescan</Filter>
     </ClCompile>
-    <ClCompile Include="src\codescan\RegionProviders.cpp">
-      <Filter>Source Files\codescan</Filter>
-    </ClCompile>
     <ClCompile Include="src\codescan\ShadowReconstructor.cpp">
-      <Filter>Source Files\codescan</Filter>
-    </ClCompile>
-    <ClCompile Include="src\codescan\SymbolResolver.cpp">
       <Filter>Source Files\codescan</Filter>
     </ClCompile>
     <ClCompile Include="src\codescan\TraceSession.cpp">
@@ -74,6 +65,9 @@
     <ClInclude Include="src\log.hpp">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="src\parallelreplay.hpp">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="src\status.hpp">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -89,9 +83,6 @@
     <ClInclude Include="src\win32meta.hpp">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="src\codescan\CallCapturer.hpp">
-      <Filter>Header Files\codescan</Filter>
-    </ClInclude>
     <ClInclude Include="src\codescan\CodeHits.hpp">
       <Filter>Header Files\codescan</Filter>
     </ClInclude>
@@ -101,19 +92,10 @@
     <ClInclude Include="src\codescan\DiscoveryPass.hpp">
       <Filter>Header Files\codescan</Filter>
     </ClInclude>
-    <ClInclude Include="src\codescan\OutParams.hpp">
-      <Filter>Header Files\codescan</Filter>
-    </ClInclude>
     <ClInclude Include="src\codescan\Region.hpp">
       <Filter>Header Files\codescan</Filter>
     </ClInclude>
-    <ClInclude Include="src\codescan\RegionProviders.hpp">
-      <Filter>Header Files\codescan</Filter>
-    </ClInclude>
     <ClInclude Include="src\codescan\ShadowReconstructor.hpp">
-      <Filter>Header Files\codescan</Filter>
-    </ClInclude>
-    <ClInclude Include="src\codescan\SymbolResolver.hpp">
       <Filter>Header Files\codescan</Filter>
     </ClInclude>
     <ClInclude Include="src\codescan\TraceSession.hpp">

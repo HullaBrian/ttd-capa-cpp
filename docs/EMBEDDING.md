@@ -100,7 +100,8 @@ assuming the tail is free.
 
 Supply `common.cancel`; it is polled during long replays and any non-zero return stops the
 pass, which then returns `TTDCAPA_E_CANCELLED` and produces no output. The predicate is
-called from the replay thread, so keep it to reading an atomic flag.
+called on the thread that called the pass, while other threads do the replaying. Polling is
+frequent, so keep it to reading an atomic flag.
 
 That covers pass 1's optional string-seeking stage as well as its sweep, which matters
 because that stage is the seek-bound one -- 4.5 s of a 6.7 s run on a 75 MB trace when it is
@@ -126,21 +127,21 @@ to make that request; the diagnostic explaining the situation reaches your log c
 
 ### What pass 2 watches
 
-By default the code scan tracks two things: the regions its discovery providers turn up
-(`NtAllocateVirtualMemory`, `NtMapViewOfSection`, `NtProtectVirtualMemory`) and the sample's own
+By default the code scan tracks two things: the regions the program created at
+runtime (found from its memory system calls) and the sample's own
 module images — the main executable plus anything loaded from outside the Windows directories.
 System modules are always excluded; their writes are the loader's, and forty snapshots of ntdll
 teach nobody anything.
 
 The second half exists for packers that unpack **in place**. UPX and most of its descendants
 never allocate — they decompress over their own image and jump into it, and
-`NtMapViewOfSection` explicitly rejects anything overlapping a loaded module. Watch only the
-providers and that whole family reconstructs to nothing at all.
+the discovery step rejects section views overlapping a loaded module. Watch only the runtime
+regions and that whole family reconstructs to nothing at all.
 
 It is not free. A module the program writes across yields a snapshot per generation, and a busy
 image can yield a great many — one trace produced 260810 snapshots on the region at
 `0x400000` alone. `max_scans_per_region` caps that per region; setting `no_scan_modules`
-removes the module images from the scan entirely, leaving the provider-discovered regions. Use
+removes the module images from the scan entirely, leaving the regions created at runtime. Use
 it when the trace is known not to need in-place-packer coverage, or when the scan's cost matters
 more than catching one. The command-line equivalent is `--no-scan-modules`.
 

@@ -1,5 +1,6 @@
 #include "utils.hpp"
 #include "abi.hpp"
+#include "parallelreplay.hpp"
 #include "ttd_pe_utils.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -10,6 +11,7 @@
 // which live in kernel32 -- so this costs no extra import library.
 #define PSAPI_VERSION 2
 #include <psapi.h>
+#include <algorithm>
 #include <cstdio>
 #include <fstream>
 #include <iostream>
@@ -383,8 +385,8 @@ namespace ttdcapa {
         // largest thing this tool produces, at the one moment it can least afford them. A
         // trace with millions of calls dies here and nowhere else.
         //
-        // So serialize everything *except* the calls, and stream those into the gap one at
-        // a time. Peak drops to the report-minus-calls plus a single call object. The bytes
+        // So serialize everything *except* the calls, and stream those into the gap a block at
+        // a time. Peak drops to the report-minus-calls plus a window of rendered calls. The bytes
         // are unchanged: the skeleton is the same nlohmann document dumped with the same
         // arguments, and each call comes from the same renderCall the DOM path uses.
         const std::string skeleton = dumpCompact(renderSkeleton(report, kCallsSentinel));
@@ -411,11 +413,27 @@ namespace ttdcapa {
 
         reportFile.write(skeleton.data(), static_cast<std::streamsize>(at));
         reportFile << "[";
-        bool first = true;
-        for (const CallRecord& callRecord : report.process.calls) {
-            if (!first) reportFile << ",";
-            first = false;
-            reportFile << dumpCompact(renderCall(callRecord));
+        // Rendering is most of the work and each call stands alone, so blocks of them are rendered
+        // side by side and written in order, a bounded number at a time.
+        constexpr size_t kBlockCalls = 1024;
+        constexpr size_t kBlocksAtOnce = 64;
+        const std::vector<CallRecord>& calls = report.process.calls;
+        for (size_t start = 0; start < calls.size(); start += kBlockCalls * kBlocksAtOnce) {
+            const size_t blocks = (std::min)(kBlocksAtOnce, (calls.size() - start + kBlockCalls - 1) / kBlockCalls);
+            std::vector<std::string> rendered(blocks);
+            forEachParallel(blocks, {}, [&]() -> std::function<void(size_t)> {
+                return [&](size_t block) {
+                    const size_t from = start + block * kBlockCalls;
+                    const size_t to = (std::min)(from + kBlockCalls, calls.size());
+                    for (size_t i = from; i < to; ++i) {
+                        if (i != 0) rendered[block] += ',';
+                        rendered[block] += dumpCompact(renderCall(calls[i]));
+                    }
+                };
+            });
+            for (const std::string& block : rendered) {
+                reportFile.write(block.data(), static_cast<std::streamsize>(block.size()));
+            }
         }
         reportFile << "]";
         reportFile.write(skeleton.data() + at + needle.size(),

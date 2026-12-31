@@ -4,13 +4,16 @@
 #include "Utils.hpp"
 
 #include "../log.hpp"
+#include "../parallelreplay.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <exception>
 #include <format>
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <unordered_map>
@@ -147,82 +150,44 @@ namespace codehits {
         // describes the *recording machine*, so a 32-bit guest recorded on an x64 box reports
         // AMD64 either way.
 
-        // Visit-coalescing dedup: a VA accumulates one or more "visits". Consecutive hits
-        // whose Sequence gap stays within gapThreshold extend the current visit; a larger gap
-        // opens a new one. Replaying forward delivers hits in trace order, so Sequence is
-        // non-decreasing across calls for a given VA.
-        struct Visit {
+        // Visit-coalescing dedup: consecutive hits whose Sequence gap stays within gapThreshold
+        // are one visit, and a larger gap opens a new one.
+        //
+        // The replay runs on many threads at once, so each collects *runs* -- hits of one VA it
+        // saw with no such gap between them -- and the runs are joined by position afterwards. A
+        // hot loop is one run however often it goes around.
+        struct Run {
             TTD::Replay::Position first{};
+            uint64_t lastSeq = 0;
             uint64_t tid = 0;
             uint64_t count = 0;
         };
-        struct Tracked {
-            std::vector<Visit> visits;
-            uint64_t lastBurst = 0;  // burst id of the current (last) visit
-            bool truncated = false;
+        struct Shard {
+            std::unordered_map<uint64_t, std::vector<Run>> runs;  // by VA
         };
-        std::unordered_map<uint64_t, Tracked> hits;
-        hits.reserve(vas.size());
-        for (uint64_t va : vas) hits.emplace(va, Tracked{});
-
-        // The "group" whose execution continuity defines a burst: the VA itself in visit mode,
-        // or its region base in reentry mode. A group has a monotonically increasing burst id
-        // that ticks whenever the group's execution gaps past the threshold. Every VA in the
-        // group opens a fresh visit when the group's burst id advances -- so a shared region
-        // burst boundary applies to all its capabilities, not just the first VA that noticed.
-        auto groupKey = [&](uint64_t va) -> uint64_t {
-            if (!config.reentry) return va;
-            auto it = vaset.region.find(va);
-            return it != vaset.region.end() ? it->second : 0;
-        };
-        struct GroupState {
-            uint64_t lastSeq = 0;
-            uint64_t burst = 0;
-            bool seen = false;
-        };
-        std::unordered_map<uint64_t, GroupState> groupState;
-
-        bool cancelled = false;
-        uint64_t accesses = 0;
-        constexpr uint64_t kCancelPollInterval = 4096;
+        ttdcapa::PerThread<Shard> shards;
+        std::atomic<bool> outOfMemory{ false };
 
         auto onAccess = [&](TTD::Replay::ICursorView::MemoryWatchpointResult const& watchpoint,
-                            TTD::Replay::IThreadView const* thread) -> bool {
-            if (config.cancelled && (++accesses % kCancelPollInterval) == 0 && config.cancelled()) {
-                cancelled = true;
-                return true;  // stop the replay
-            }
+                            TTD::Replay::IThreadView const* thread) noexcept -> bool {
             if (!isExecuteAccess(watchpoint.AccessType)) return false;
-            uint64_t const va = static_cast<uint64_t>(watchpoint.Address);
-            auto it = hits.find(va);
-            if (it == hits.end()) return false;  // an address we aren't tracking
-            Tracked& t = it->second;
-
-            TTD::Replay::Position pos = thread->GetPosition();
-            uint64_t const seq = static_cast<uint64_t>(pos.Sequence);
-
-            // Advance the group's burst id once per hit (the first VA to cross the gap ticks
-            // it; the rest of the burst see the already-ticked id and still open new visits).
-            GroupState& g = groupState[groupKey(va)];
-            if (g.seen && seq > g.lastSeq && (seq - g.lastSeq) > config.gapThreshold) ++g.burst;
-            g.lastSeq = seq;
-            g.seen = true;
-
-            bool const newVisit = t.visits.empty() || t.lastBurst != g.burst;
-            if (newVisit) {
-                if (t.visits.size() < config.maxVisitsPerVa) {
-                    t.visits.push_back(Visit{
-                        pos, static_cast<uint64_t>(thread->GetThreadInfo().UniqueId), 1});
+            try {
+                std::vector<Run>& runs = shards.local().runs[static_cast<uint64_t>(watchpoint.Address)];
+                TTD::Replay::Position const at = thread->GetPosition();
+                uint64_t const seq = static_cast<uint64_t>(at.Sequence);
+                uint64_t const tid = static_cast<uint64_t>(thread->GetThreadInfo().UniqueId);
+                // A thread of the engine's can be handed an earlier part of the trace next, which
+                // the first comparison catches
+                if (!runs.empty() && seq >= runs.back().lastSeq && seq - runs.back().lastSeq <= config.gapThreshold) {
+                    runs.back().lastSeq = seq;
+                    ++runs.back().count;
                 } else {
-                    // hit the per-VA cap: keep counting into the last visit rather than
-                    // spawning unbounded records.
-                    ++t.visits.back().count;
-                    t.truncated = true;
+                    runs.push_back(Run{ at, seq, tid, 1 });
                 }
-            } else {
-                ++t.visits.back().count;
+            } catch (...) {
+                outOfMemory = true;
+                return true;
             }
-            t.lastBurst = g.burst;
             return false;  // observe only; never stop the replay
         };
 
@@ -239,13 +204,56 @@ namespace codehits {
         }
         cursor->SetMemoryWatchpointCallback(onAccess);
         cursor->SetEventMask(TTD::Replay::EventMask::MemoryWatchpoint);
-        cursor->SetReplayFlags(TTD::Replay::ReplayFlags::ReplaySegmentsSequentially);
-        cursor->SetPosition(TTD::Replay::Position::Min);
-        cursor->ReplayForward();
-
-        if (cancelled) {
+        if (!ttdcapa::replayWholeTrace(cursor.get(), config.cancelled)) {
             ttdcapa::log::err() << "[codehits] cancelled; partial hits discarded\n";
             return ttdcapa::Status::Cancelled;
+        }
+        if (outOfMemory) {
+            ttdcapa::log::err() << "[codehits] ran out of memory recording the hits\n";
+            return ttdcapa::Status::Internal;
+        }
+
+        // The "group" whose execution continuity defines a visit: the VA itself in visit mode, or
+        // its region in reentry mode, where a gap in the whole region's execution opens a new visit
+        // for every VA in it.
+        struct GroupRun {
+            uint64_t va = 0;
+            Run run;
+        };
+        std::map<uint64_t, std::vector<GroupRun>> groups;
+        shards.each([&](Shard const& shard) {
+            for (auto const& [va, runs] : shard.runs) {
+                auto const region = vaset.region.find(va);
+                uint64_t const group = !config.reentry ? va : region != vaset.region.end() ? region->second : 0;
+                for (Run const& run : runs) groups[group].push_back({ va, run });
+            }
+        });
+
+        struct Tracked {
+            std::vector<Run> visits;
+            uint64_t burst = 0;  // the group burst the last visit belongs to
+            bool truncated = false;
+        };
+        std::unordered_map<uint64_t, Tracked> hits;
+        for (auto& [group, runs] : groups) {
+            std::sort(runs.begin(), runs.end(), [](GroupRun const& a, GroupRun const& b) { return a.run.first < b.run.first; });
+            uint64_t lastSeq = 0, burst = 0;
+            for (GroupRun const& entry : runs) {
+                uint64_t const seq = static_cast<uint64_t>(entry.run.first.Sequence);
+                if (burst == 0 || (seq > lastSeq && seq - lastSeq > config.gapThreshold)) ++burst;
+                lastSeq = (std::max)(lastSeq, entry.run.lastSeq);
+
+                Tracked& tracked = hits[entry.va];
+                if (tracked.burst != burst && tracked.visits.size() < config.maxVisitsPerVa) {
+                    tracked.visits.push_back(entry.run);
+                } else if (!tracked.visits.empty()) {
+                    // the same visit, or past the per-VA cap: keep counting into the last visit
+                    // rather than spawning unbounded records.
+                    tracked.truncated |= tracked.burst != burst;
+                    tracked.visits.back().count += entry.run.count;
+                }
+                tracked.burst = burst;
+            }
         }
 
         size_t executedVas = 0;
@@ -256,7 +264,7 @@ namespace codehits {
             if (t.visits.empty()) continue;  // watched but never executed in the recording
             ++executedVas;
             anyTruncated = anyTruncated || t.truncated;
-            for (Visit const& v : t.visits) {
+            for (Run const& v : t.visits) {
                 ++totalVisits;
                 arr.push_back({
                     { "va", va },

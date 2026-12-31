@@ -81,7 +81,8 @@ namespace ttdcapa {
     // Re-read the deferred dereferences at the return position and patch them into
     // `args` (which must be the vector decodeArgs filled in for this same call).
     void resolvePendingOuts(const std::vector<PendingOut>& pending,
-                            const CallFrame& frame,
+                            MemorySource const& src,
+                            GuestArch arch,
                             const DecodeOptions& opt,
                             std::vector<DecodedArg>& args);
 

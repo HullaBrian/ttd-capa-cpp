@@ -1,4 +1,5 @@
 #include "ttdutils.hpp"
+#include "parallelreplay.hpp"
 #include "utils.hpp"
 #include "ttd_pe_utils.hpp"
 
@@ -17,34 +18,39 @@
 #include <TTD/ErrorReporting.h>
 
 namespace ttdcapa {
-    std::unordered_map<uint64_t, ResolvedExport> resolveTraceModuleExports(TTD::Replay::UniqueReplayEngine& engine, TTD::Replay::UniqueCursor& cursor) {
+    std::unordered_map<uint64_t, ResolvedExport> resolveTraceModuleExports(TTD::Replay::UniqueReplayEngine& engine) {
         std::unordered_map<uint64_t, ResolvedExport> resolvedTraceModuleExports;  // function VA -> resolved target
 
         size_t count = engine->GetModuleLoadedEventCount();
         TTD::Replay::ModuleLoadedEvent const* moduleLoadEvents = engine->GetModuleLoadedEventList();
-        cursor->SetPosition(engine->GetFirstPosition());
+
+        // Each module is read where it was loaded, and a seek apiece adds up over dozens of them
+        struct ModuleTable {
+            std::vector<std::pair<uint64_t, std::string>> exports;
+            bool is64 = true;
+        };
+        std::vector<ModuleTable> tables(count);
+        forEachParallel(count, {}, [&]() -> std::function<void(size_t)> {
+            auto cursor = std::make_shared<TTD::Replay::UniqueCursor>(engine->NewCursor());
+            return [&, cursor](size_t i) {
+                (*cursor)->SetPosition(moduleLoadEvents[i].Position);
+                if (!getModuleExports(cursor.get(), moduleLoadEvents[i].pModule->Address, tables[i].exports, &tables[i].is64)) {
+                    tables[i].exports.clear();
+                }
+            };
+        });
 
         for (size_t i = 0; i < count; i++) {
-            TTD::Replay::ModuleLoadedEvent const& moduleLoadEvent = moduleLoadEvents[i];
-
-            // std::wcout << std::format(L"[+] Found module: {}\n", moduleLoadEvent.pModule->pName);
-            cursor->SetPosition(moduleLoadEvent.Position);
-
-            // walk module exports
-            std::wstring moduleName(moduleLoadEvent.pModule->pName, moduleLoadEvent.pModule->NameLength);
+            std::wstring moduleName(moduleLoadEvents[i].pModule->pName, moduleLoadEvents[i].pModule->NameLength);
             std::string moduleBaseName = getModuleBaseName(moduleName);
             std::wstring moduleNameStripped(moduleBaseName.begin(), moduleBaseName.end());
 
-            std::vector<std::pair<uint64_t, std::string>> moduleExports;
-            bool is64 = true;
-            if (getModuleExports(&cursor, moduleLoadEvent.pModule->Address, moduleExports, &is64)) {
-                for (auto& moduleExport : moduleExports) {
-                    ResolvedExport resolved;
-                    resolved.module = moduleNameStripped;
-                    resolved.api = std::move(moduleExport.second);
-                    resolved.is64 = is64;
-                    resolvedTraceModuleExports.emplace(moduleExport.first, std::move(resolved));
-                }
+            for (auto& moduleExport : tables[i].exports) {
+                ResolvedExport resolved;
+                resolved.module = moduleNameStripped;
+                resolved.api = std::move(moduleExport.second);
+                resolved.is64 = tables[i].is64;
+                resolvedTraceModuleExports.emplace(moduleExport.first, std::move(resolved));
             }
         }
 

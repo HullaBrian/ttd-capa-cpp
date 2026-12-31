@@ -141,7 +141,7 @@ namespace ttdcapa {
     };
 
     // Navigates all module load events, and returns a map of all function VAs along with their associated module and function name
-    std::unordered_map<uint64_t, ResolvedExport> resolveTraceModuleExports(TTD::Replay::UniqueReplayEngine& engine, TTD::Replay::UniqueCursor& cursor);
+    std::unordered_map<uint64_t, ResolvedExport> resolveTraceModuleExports(TTD::Replay::UniqueReplayEngine& engine);
 
     // TTD memory read utility function
     size_t readMemory(TTD::Replay::UniqueCursor* cursor, TTD::GuestAddress addr, void* dest, unsigned __int64 size);
