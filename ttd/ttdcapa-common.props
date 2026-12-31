@@ -15,7 +15,7 @@
     <!-- Must match the installed Microsoft.TimeTravelDebugging.Apis NuGet version. -->
     <TTDApiVersion>0.9.5</TTDApiVersion>
     <!-- Reported by ttdcapa_version_string(). -->
-    <TtdCapaVersion>0.3.0</TtdCapaVersion>
+    <TtdCapaVersion>0.2.1</TtdCapaVersion>
     <!-- Keep build artifacts tidy and out of the source tree:
            obj\<Project>\<Platform>\<Config>\  intermediate files (.obj, .tlog, .ilk, compiler .pdb)
            bin\<Platform>\<Config>\            final outputs (.exe, .dll, .lib, linker .pdb, TTD DLLs)
@@ -42,8 +42,17 @@
     </Link>
   </ItemDefinitionGroup>
 
+  <!-- The C++ runtime is linked in, so neither output needs the Visual C++ Redistributable.
+       The DLL's interface is plain C, so a host may use any runtime of its own. -->
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Debug'">
+    <ClCompile>
+      <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
+    </ClCompile>
+  </ItemDefinitionGroup>
+
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
     <ClCompile>
+      <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <Optimization>MaxSpeed</Optimization>
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>

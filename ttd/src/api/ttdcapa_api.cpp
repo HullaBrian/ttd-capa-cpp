@@ -24,7 +24,7 @@
 
 // Stamped by the build; the fallback keeps a direct compile of these sources working.
 #ifndef TTDCAPA_VERSION
-#define TTDCAPA_VERSION "0.2.0"
+#define TTDCAPA_VERSION "0.2.1"
 #endif
 
 namespace {
