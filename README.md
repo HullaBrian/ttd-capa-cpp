@@ -27,8 +27,8 @@ so capabilities that exist only after unpacking are recovered (right).
 
 The extractor is built on Microsoft's TTD C++ SDK and
 [nlohmann/json](https://github.com/nlohmann/json). The trace's module load events give the address,
-name and owning module of every exported function. The extractor replays the trace with an execute
-watchpoint on each of those addresses and records a call when a thread enters an export right after
+name and owning module of every exported function. The extractor replays the trace on all processors, watching
+execution in every exporting module, and records a call when a thread enters an export right after
 a `call`, with that call's return address on top of the stack. Each record holds the module, the
 function, the arguments, the return value and the trace position of the `call` instruction.
 

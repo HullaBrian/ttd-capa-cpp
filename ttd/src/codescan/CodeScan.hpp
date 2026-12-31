@@ -35,9 +35,9 @@ namespace codescan {
         // loaded from outside the Windows directories.
         //
         // A packer that unpacks *in place* never allocates: UPX and most of its
-        // descendants decompress over their own image and jump into it. The providers
-        // above watch allocations and section views, and NtMapViewOfSection's explicitly
-        // rejects anything overlapping a loaded module, so that whole family of samples
+        // descendants decompress over their own image and jump into it. Region
+        // discovery follows allocations and section views, and explicitly rejects a
+        // view overlapping a loaded module, so that whole family of samples
         // reconstructs to nothing at all. Watching the sample's image closes it: the
         // writes are the unpacking, and the first execution after them is the unpacked
         // entry point.

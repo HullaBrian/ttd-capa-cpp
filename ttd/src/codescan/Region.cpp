@@ -1,60 +1,101 @@
 #include "Region.hpp"
 
 #include <algorithm>
+#include <iterator>
+#include <utility>
 
 using namespace discovery;
 
-// Regions are keyed by base, so only those starting at or after (low - largest region seen) and
-// before high can overlap. Walking that window keeps lookups logarithmic rather than linear.
-static uint64_t backScanStart(uint64_t low, uint64_t maxRegionSize) {
-    return (low > maxRegionSize) ? (low - maxRegionSize) : 0;
+namespace {
+    using RegionMap = MemoryRegions::Map;  // by base; the regions in one never overlap
+
+    // The first region reaching past `low`, so walking on from it visits the overlapping ones
+    template <typename TMap>
+    auto firstReaching(TMap& regions, uint64_t low) {
+        auto it = regions.upper_bound(low);
+        if (it != regions.begin() && std::prev(it)->second.end() > low) --it;
+        return it;
+    }
+
+    // Adds a region, absorbing every one it overlaps
+    void absorb(RegionMap& regions, Region region) {
+        // Growing backwards cannot reach a further region: the one absorbed did not overlap it
+        for (auto it = firstReaching(regions, region.base); it != regions.end() && it->first < region.end();) {
+            Region const& part = it->second;
+            uint64_t const end = (std::max)(region.end(), part.end());
+            region.base = (std::min)(region.base, part.base);
+            region.size = end - region.base;
+            region.protection |= part.protection;
+            it = regions.erase(it);
+        }
+        regions.emplace(region.base, region);
+    }
+
+    // A partial release leaves the rest of the region in use, so only whole ones end
+    void release(RegionMap& live, std::vector<Region>& released, AddressEvent const& event) {
+        uint64_t const end = event.base + (std::max<uint64_t>)(event.size, 1);
+        for (auto it = firstReaching(live, event.base); it != live.end() && it->first < end;) {
+            Region const& region = it->second;
+            if (event.size != 0 && !(event.base <= region.base && region.end() <= end)) {
+                ++it;
+                continue;
+            }
+            released.push_back(region);
+            it = live.erase(it);
+        }
+    }
 }
 
 bool MemoryRegions::addRegion(Region region) {
     if (region.size == 0) return false;
     if (this->overlapsExisting(region.base, region.size)) return false;
 
-    this->m_maxRegionSize = (std::max)(this->m_maxRegionSize, region.size);
     this->m_byBase[region.base] = region;
-
     return true;
 }
 
 bool MemoryRegions::overlapsExisting(uint64_t base, uint64_t size) const {
     if (size == 0) return false;
 
-    uint64_t const high = base + size;
-    auto it = this->m_byBase.lower_bound(backScanStart(base, this->m_maxRegionSize));
-
-    for (; it != this->m_byBase.end() && it->first < high; ++it) {
-        if (it->second.end() > base) return true;
-    }
-
-    return false;
+    auto const it = firstReaching(this->m_byBase, base);
+    return it != this->m_byBase.end() && it->first < base + size;
 }
 
-std::vector<Region*> MemoryRegions::overlapping(uint64_t low, uint64_t high) {
-    std::vector<Region*> hits;
-    if (low >= high) return hits;
+MemoryRegions discovery::buildRegions(std::vector<AddressEvent> events) {
+    std::stable_sort(events.begin(), events.end(), [](AddressEvent const& a, AddressEvent const& b) {
+        return a.at < b.at;
+    });
 
-    auto it = this->m_byBase.lower_bound(backScanStart(low, this->m_maxRegionSize));
+    RegionMap live;
+    std::vector<Region> all;
+    for (AddressEvent const& event : events) {
+        switch (event.kind) {
+            case AddressEvent::Kind::Allocate:
+                if (event.size != 0) absorb(live, Region{ event.base, event.size, event.protection });
+                break;
+            case AddressEvent::Kind::Release:
+                release(live, all, event);
+                break;
+            case AddressEvent::Kind::Protect:
+                if ((event.protection & ExecutableProtectionMask) == 0) break;  // never takes it away
+                for (auto it = firstReaching(live, event.base);
+                     it != live.end() && it->first < event.base + event.size; ++it) {
+                    it->second.protection |= event.protection;
+                }
+                break;
+        }
+    }
+    for (auto const& [base, region] : live) all.push_back(region);
 
-    for (; it != this->m_byBase.end() && it->first < high; ++it) {
-        if (it->second.end() > low) hits.push_back(&(it->second));
+    RegionMap executable;
+    for (Region const& region : all) {
+        if (region.isExecutable()) absorb(executable, region);
     }
 
-    return hits;
-}
-
-size_t MemoryRegions::reclassifyExecutable(uint64_t base, uint64_t size) {
-    size_t reclassified = 0;
-
-    for (Region* region : this->overlapping(base, base + size)) {
-        if (region->isExecutable()) continue;  // already executable; nothing to report
-
-        region->protection |= ExecuteReadProtection;
-        ++reclassified;
+    MemoryRegions regions;
+    for (auto const& [base, region] : executable) regions.addRegion(region);
+    for (Region const& region : all) {
+        if (!region.isExecutable()) regions.addRegion(region);
     }
-
-    return reclassified;
+    return regions;
 }

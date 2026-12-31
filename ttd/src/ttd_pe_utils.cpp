@@ -5,6 +5,7 @@
 #include <array>
 #include <cctype>
 #include <cstring>
+#include <unordered_map>
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -17,8 +18,48 @@
 namespace ttdcapa {
 namespace {
 
+// Reads through a cursor that stays put, a page at a time. An export table is tens of thousands
+// of reads of a few bytes each, all in the same few pages, and it is the number of queries that
+// costs. What a page query could not supply is asked for directly, so the answers are the same.
+class PagedReader {
+public:
+    explicit PagedReader(TTD::Replay::UniqueCursor* cursor) : m_cursor(cursor) {}
+
+    size_t read(TTD::GuestAddress addr, void* dst, size_t size) {
+        const uint64_t offset = static_cast<uint64_t>(addr) % kPage;
+        if (offset + size <= kPage) {
+            const uint64_t base = static_cast<uint64_t>(addr) - offset;
+            auto [it, fresh] = m_pages.try_emplace(base);
+            Page& page = it->second;
+            if (fresh) {
+                page.filled = readMemory(m_cursor, TTD::GuestAddress{ base }, page.bytes.data(), kPage);
+            }
+            if (offset + size <= page.filled) {
+                std::memcpy(dst, page.bytes.data() + offset, size);
+                return size;
+            }
+        }
+        return readMemory(m_cursor, addr, dst, size);
+    }
+
+private:
+    static constexpr size_t kPage = 0x1000;
+    struct Page {
+        size_t filled = 0;
+        std::array<uint8_t, kPage> bytes;
+    };
+    TTD::Replay::UniqueCursor* m_cursor;
+    std::unordered_map<uint64_t, Page> m_pages;
+};
+
+using ttdcapa::readMemory;
+size_t readMemory(PagedReader* reader, TTD::GuestAddress addr, void* dst, size_t size) {
+    return reader->read(addr, dst, size);
+}
+
 // Read a NUL-terminated ASCII string at a guest address (bounded).
-std::string readCSTR(TTD::Replay::UniqueCursor* cursor, TTD::GuestAddress addr, size_t maxLength = 512) {
+template <typename Reader>
+std::string readCSTR(Reader* cursor, TTD::GuestAddress addr, size_t maxLength = 512) {
     std::string s;
     s.reserve(64);
     char chunk[64];
@@ -184,14 +225,15 @@ bool getModuleExports(TTD::Replay::UniqueCursor* cursor, TTD::GuestAddress modul
     const uint32_t dir_end = dir.VirtualAddress + dir.Size;
 
     // Walk the name table; each name maps (via the ordinal table) to a function RVA.
+    PagedReader reader(cursor);
     for (uint32_t i = 0; i < exp.NumberOfNames; ++i) {
         uint32_t name_rva = 0;
-        if (!readMemory(cursor, moduleBaseAddress + exp.AddressOfNames + i * sizeof(uint32_t), &name_rva, sizeof(name_rva))) {
+        if (!readMemory(&reader, moduleBaseAddress + exp.AddressOfNames + i * sizeof(uint32_t), &name_rva, sizeof(name_rva))) {
             break;
         }
 
         uint16_t ordinal = 0;
-        if (!readMemory(cursor, moduleBaseAddress + exp.AddressOfNameOrdinals + i * sizeof(uint16_t), &ordinal, sizeof(ordinal))) {
+        if (!readMemory(&reader, moduleBaseAddress + exp.AddressOfNameOrdinals + i * sizeof(uint16_t), &ordinal, sizeof(ordinal))) {
             break;
         }
 
@@ -200,7 +242,7 @@ bool getModuleExports(TTD::Replay::UniqueCursor* cursor, TTD::GuestAddress modul
         }
 
         uint32_t func_rva = 0;
-        if (!readMemory(cursor, moduleBaseAddress + exp.AddressOfFunctions + ordinal * sizeof(uint32_t), &func_rva, sizeof(func_rva))) {
+        if (!readMemory(&reader, moduleBaseAddress + exp.AddressOfFunctions + ordinal * sizeof(uint32_t), &func_rva, sizeof(func_rva))) {
             continue;
         }
 
@@ -213,7 +255,7 @@ bool getModuleExports(TTD::Replay::UniqueCursor* cursor, TTD::GuestAddress modul
             continue;
         }
 
-        std::string name = readCSTR(cursor, moduleBaseAddress + name_rva);
+        std::string name = readCSTR(&reader, moduleBaseAddress + name_rva);
 
         // Skip empty export names (possibly due to error in parsing name)
         if (name.empty()) {

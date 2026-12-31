@@ -7,10 +7,13 @@ capa-cpp's static analysis over it.
 
 ## How the pass works
 
-1. Replay the trace once to find every memory region the program created at runtime
-   (`NtAllocateVirtualMemory` / `NtMapViewOfSection`), reclassifying any later flipped executable
-   (`NtProtectVirtualMemory`). Normally loaded modules are filtered out.
-2. For each executable region, do one scoped replay watching both writes and executes, and
+1. Find every memory region the program created at runtime from the system calls in the trace:
+   allocations, section views, protection changes, frees and unmaps. TTD records each entry to the
+   kernel, so this sees calls made with a program's own `syscall` instruction as well as those made
+   through `ntdll`. The system call numbers are read from the `ntdll` stubs in the trace. A failed
+   call, or one aimed at another process, creates no region. Normally loaded modules are filtered
+   out.
+2. Replay the trace on all processors, watching writes and executes in every region at once, and
    reconstruct the region's contents at the moments code actually ran in it. Because a capa scan
    is far more expensive than a byte-pattern scan, the trigger is execution, not writes: one
    snapshot per *writes-then-execute* generation. A one-shot unpacker yields a single snapshot;

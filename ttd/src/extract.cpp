@@ -2,6 +2,7 @@
 
 #include "abi.hpp"
 #include "log.hpp"
+#include "parallelreplay.hpp"
 #include "ttd_pe_utils.hpp"
 #include "ttdutils.hpp"
 #include "win32meta.hpp"
@@ -16,9 +17,14 @@
 #include <TTD/ErrorReporting.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
+#include <map>
+#include <memory>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -35,7 +41,8 @@ namespace ttdcapa {
             // at the same slot, and a return that matches a call deeper in the list proves
             // every call above it was unwound (an exception, longjmp) and will never return.
             uint64_t ret_slot = 0;
-            size_t call_index = 0;
+            CallRecord* call = nullptr;
+            uint64_t order = 0;               // among its chunk's calls and boundary returns
             GuestArch arch = GuestArch::X64;  // must match the entry pass to re-read correctly
             std::vector<PendingOut> pending;
             // Parameters the metadata types as strings that read back as nothing at the
@@ -47,6 +54,193 @@ namespace ttdcapa {
             // thread, with the same view, and ask again for the cost of a read.
             std::vector<uint16_t> unread_strings;
         };
+
+        // One return, as the callback saw it.
+        struct Return {
+            uint64_t target = 0;
+            uint64_t pc = 0;
+            uint64_t sp = 0;
+
+            // Which slot the return address is being popped from. The callback can stand before
+            // the `ret` or after it; after it, the program counter is already the return address
+            // and the slot is one word below the stack.
+            uint64_t slot(GuestArch arch) const {
+                return this->pc == this->target ? this->sp - (arch == GuestArch::X64 ? 8 : 4) : this->sp;
+            }
+            bool matches(InFlight const& f) const {
+                return f.ret_addr == this->target && f.ret_slot == this->slot(f.arch);
+            }
+        };
+
+        // Whether `ret` returns from a call in `stack`, leaving that call on top if so.
+        bool unwindTo(std::vector<InFlight>& stack, Return const& ret, size_t& unwound) {
+            if (stack.empty()) {
+                return false;
+            }
+            InFlight const& top = stack.back();
+            if (ret.matches(top)) {
+                return true;
+            }
+            if (top.ret_slot >= ret.slot(top.arch)) {
+                return false;
+            }
+            // The top call's frame lies below this return's: if a call further down is the one
+            // returning, everything above it was unwound. Search only then -- a return from an
+            // unrecorded function, the common case, costs one comparison. Matching a specific call
+            // rather than popping every frame below the stack pointer keeps a switch to another
+            // stack (a fiber) from discarding calls that are still running.
+            for (size_t k = stack.size() - 1; k-- > 0;) {
+                if (ret.matches(stack[k])) {
+                    unwound += stack.size() - 1 - k;
+                    stack.resize(k + 1);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Answers "not an export's entry" for nearly every address that is not one, from one bit.
+        class EntryFilter {
+        public:
+            template <typename Map>
+            explicit EntryFilter(Map const& exports) : bits_(size_t{ 1 } << (kIndexBits - 6)) {
+                for (auto const& entry : exports) {
+                    size_t const i = index(entry.first);
+                    bits_[i >> 6] |= 1ull << (i & 63);
+                }
+            }
+            bool mayContain(uint64_t va) const {
+                size_t const i = index(va);
+                return (bits_[i >> 6] >> (i & 63)) & 1;
+            }
+
+        private:
+            static constexpr int kIndexBits = 21;  // 256 KB, a few percent full on a large process
+            static size_t index(uint64_t va) {
+                return static_cast<size_t>((va * 0x9E3779B97F4A7C15ull) >> (64 - kIndexBits));
+            }
+            std::vector<uint64_t> bits_;
+        };
+
+        // A call instruction whose export entry, if it has one, has not been reached yet.
+        struct ArmedCall {
+            TTD::Replay::Position position{};
+            uint64_t fall_through = 0;
+            uint64_t target = 0;
+        };
+
+        struct SweptCall {
+            TTD::Replay::Position position{};
+            CallRecord record;
+        };
+
+        // What the sweep saw of one chunk: a contiguous stretch of a single guest thread, which
+        // the engine replays on one host thread (see parallelreplay.hpp). Everything that begins
+        // and ends inside it is settled on the spot. A call can straddle the boundary, though, and
+        // the chunk before may well be replayed later than this one, so whatever could belong to
+        // it is kept here for joinChunks() to match up.
+        struct Chunk {
+            uint64_t utid = 0;
+            TTD::Replay::Position start{};
+            std::deque<SweptCall> calls;  // a deque, because InFlight points into it
+            std::vector<InFlight> in_flight;
+            uint64_t order = 0;
+
+            bool armed = false;
+            ArmedCall call;
+
+            // Export entries reached before the chunk's first call or return: the previous chunk
+            // may have ended between a call and the entry it was heading for. Fully captured, as
+            // the thread will never stand here again, but recorded only if the call turns up.
+            struct EarlyEntry {
+                uint64_t va = 0;
+                bool return_stub = false;
+                CallRecord record;
+                InFlight frame;
+            };
+            std::deque<EarlyEntry> early;
+            bool event_seen = false;
+
+            // Returns that may belong to a call an earlier chunk made
+            struct BoundaryReturn {
+                Return ret;
+                TTD::Replay::Position position{};
+                uint64_t value = 0;
+                uint64_t order = 0;
+            };
+            std::vector<BoundaryReturn> returns;
+
+            // The frames that were already on a stack when the chunk began all sit at or above
+            // `floor`, and as one of them returns everything up to it is gone, so the floor rises
+            // with each. That leaves about as many candidates as the stack was deep. A thread can
+            // have several stacks (WoW64 code has two), told apart by distance; mistaking one for
+            // two only keeps returns that then match nothing.
+            struct Stack {
+                uint64_t low = 0;
+                uint64_t high = 0;
+                uint64_t floor = 0;
+            };
+            std::vector<Stack> stacks;
+
+            Stack& stackAt(uint64_t sp) {
+                constexpr uint64_t kReach = 0x10000;
+                for (size_t i = stacks.size(); i-- > 0;) {
+                    Stack& stack = stacks[i];
+                    if (sp + kReach >= stack.low && sp <= stack.high + kReach) {
+                        stack.low = (std::min)(stack.low, sp);
+                        stack.high = (std::max)(stack.high, sp);
+                        if (i + 1 != stacks.size()) std::swap(stack, stacks.back());
+                        return stacks.back();
+                    }
+                }
+                // The callback may stand on either side of the return address being popped
+                return stacks.emplace_back(Stack{ sp, sp, sp - 16 });
+            }
+
+            // Whether a return may be from a frame older than the chunk
+            bool reachesBack(uint64_t sp) {
+                Stack& stack = stackAt(sp);
+                if (sp < stack.floor) {
+                    return false;
+                }
+                stack.floor = sp;
+                return true;
+            }
+        };
+
+        // Fills in what a call returned. `src` is a view standing at the return, on its thread.
+        size_t readAtReturn(InFlight const& frame, MemorySource const& src, DecodeOptions const& opt) {
+            CallRecord& call = *frame.call;
+            size_t strings = 0;
+            // Free of charge: we are already here, on the right thread,
+            // with a view that has since watched the callee read the string.
+            for (uint16_t pi : frame.unread_strings) {
+                if (pi < call.params.size()
+                    && recoverString(src, opt, call.params[pi], /*accept_truncated=*/false)) {
+                    // Deliberately not marked from_return, although this read
+                    // happens at the return. That flag exists so a consumer can
+                    // tell a pre-call value from a post-call one, and every
+                    // parameter reaching here is [In]: the callee does not write
+                    // it, so the bytes are the caller's input and describe the
+                    // moment of the call. Reading them later is how we recovered
+                    // the value, not when it became true. Marking them would put
+                    // an '@ret' on every recovered string argument in the
+                    // timeline and read as "this was an output".
+                    ++strings;
+                }
+            }
+            // The payoff of a time-travel trace: [Out] parameters can be
+            // rendered filled in, which a live debugger can't easily do.
+            // Pointer width has to match the entry pass, so it is carried
+            // over rather than re-derived here.
+            if (!frame.pending.empty()) {
+                resolvePendingOuts(frame.pending, src, frame.arch, opt, call.params);
+            }
+            if (strings != 0 || !frame.pending.empty()) {
+                call.args = toCapaArgs(call.params);
+            }
+            return strings;
+        }
 
         // Whether the code at an export does nothing but return, at most setting a constant
         // return value first: `ret`, `ret n`, `xor eax,eax; ret`, `mov eax,imm; ret` and the like.
@@ -73,11 +267,6 @@ namespace ttdcapa {
             }
             return (has(1) && b[i] == 0xC3) || (has(3) && b[i] == 0xC2);
         }
-
-        // How many call/return events pass between cancellation checks. Calling into the
-        // host's predicate on every event would show up in the sweep's cost on a trace with
-        // millions of them, and a fraction of a second of extra latency on cancel is fine.
-        constexpr uint64_t kCancelPollInterval = 8192;
 
         std::string formatPosition(TTD::Replay::Position const& position) {
             char buffer[40];
@@ -111,7 +300,7 @@ namespace ttdcapa {
 
         // One string parameter the sweep could not read, and where to stand to try again.
         struct StringMiss {
-            uint64_t sequence = 0;  // sort key: seek the cursor forward, never backwards
+            uint64_t sequence = 0;  // sort key, so that misses at one position share a seek
             uint64_t steps = 0;
             size_t call_index = 0;
             uint16_t param_index = 0;
@@ -135,8 +324,7 @@ namespace ttdcapa {
         // would show the pointer and drop the string -- and capa, which matches on the
         // string, would never see it either. The bytes are in the trace the whole time; a
         // cursor parked at the same position and asked at GloballyConservative returns
-        // them. So collect the misses during the sweep and settle them here, in one
-        // forward pass over the trace rather than a seek per call.
+        // them. So settle the misses here, each position on whichever worker's cursor is free.
         Recovery recoverMissedStrings(TTD::Replay::UniqueReplayEngine& engine,
                                       DecodeOptions const& opt, Report& out,
                                       std::function<bool()> const& cancelled) {
@@ -193,48 +381,46 @@ namespace ttdcapa {
             log::dbg() << "[+] Recovering " << misses.size()
                        << " string parameter(s) the sweep could not read...\n";
 
-            TTD::Replay::UniqueCursor cursor{ engine->NewCursor() };
-            MemorySource const src{ cursor.get(),
-                                    TTD::Replay::QueryMemoryPolicy::GloballyConservative };
+            // One seek serves every miss at the same position, and seeks are the whole cost here
+            std::vector<size_t> groups;  // index of each position's first miss
+            for (size_t i = 0; i < misses.size(); ++i) {
+                if (i == 0 || misses[i].sequence != misses[i - 1].sequence || misses[i].steps != misses[i - 1].steps) {
+                    groups.push_back(i);
+                }
+            }
 
             Recovery result;
+            std::vector<uint8_t> recovered(misses.size(), 0);
+            result.cancelled = !forEachParallel(groups.size(), cancelled, [&]() -> std::function<void(size_t)> {
+                auto cursor = std::make_shared<TTD::Replay::UniqueCursor>(engine->NewCursor());
+                return [&, cursor](size_t group) {
+                    size_t const first = groups[group];
+                    size_t const last = group + 1 < groups.size() ? groups[group + 1] : misses.size();
+                    (*cursor)->SetPosition(
+                        TTD::Replay::Position{ static_cast<TTD::SequenceId>(misses[first].sequence),
+                                               static_cast<TTD::Replay::StepCount>(misses[first].steps) });
+                    MemorySource const src{ cursor->get(), TTD::Replay::QueryMemoryPolicy::GloballyConservative };
+                    for (size_t i = first; i < last; ++i) {
+                        // Two misses of one call are different parameters, so nothing is shared
+                        DecodedArg& arg = out.process.calls[misses[i].call_index].params[misses[i].param_index];
+                        if (recoverString(src, opt, arg)) {
+                            // Where the read happened is part of the answer: an [Out] parameter was
+                            // read past the callee's write, and a consumer that cannot tell a
+                            // pre-call value from a post-call one will attribute it to the wrong
+                            // moment. recoverString does not set this itself because it is also used
+                            // for [In] parameters read at the call, where it must stay false.
+                            arg.from_return = misses[i].at_return;
+                            recovered[i] = 1;
+                        }
+                    }
+                };
+            });
+
             std::vector<size_t> changed;
-            uint64_t last_seq = ~0ull, last_steps = ~0ull;
             for (size_t i = 0; i < misses.size(); ++i) {
-                // Polled every iteration, not on the sweep's kCancelPollInterval. That
-                // interval is sized for the millions of events a sweep sees; this loop runs
-                // over misses, of which there are hundreds, so any interval wider than one
-                // fires only at i == 0 and leaves every seek after it uninterruptible. This
-                // is also the seek-bound part of extraction -- the part a host most wants to
-                // be able to stop -- and one std::function call is nothing beside a loop body
-                // that seeks the trace.
-                if (cancelled && cancelled()) {
-                    result.cancelled = true;
-                    break;
-                }
-                StringMiss const& miss = misses[i];
-                if (miss.sequence != last_seq || miss.steps != last_steps) {
-                    // A seek, not a ReplayForward to the same place: the misses are
-                    // sorted so this only ever moves forward, and measured on a 75 MB
-                    // trace the two cost the same (22.3s vs 22.6s for 1673 positions),
-                    // so there is nothing to buy by replaying the gap.
-                    cursor->SetPosition(
-                        TTD::Replay::Position{ static_cast<TTD::SequenceId>(miss.sequence),
-                                               static_cast<TTD::Replay::StepCount>(miss.steps) });
-                    last_seq = miss.sequence;
-                    last_steps = miss.steps;
-                }
-                CallRecord& call = out.process.calls[miss.call_index];
-                DecodedArg& arg = call.params[miss.param_index];
-                if (recoverString(src, opt, arg)) {
-                    // Where the read happened is part of the answer: an [Out] parameter was
-                    // read past the callee's write, and a consumer that cannot tell a
-                    // pre-call value from a post-call one will attribute it to the wrong
-                    // moment. recoverString does not set this itself because it is also used
-                    // for [In] parameters read at the call, where it must stay false.
-                    arg.from_return = miss.at_return;
+                if (recovered[i]) {
                     ++result.recovered;
-                    changed.push_back(miss.call_index);
+                    changed.push_back(misses[i].call_index);
                 }
             }
 
@@ -302,7 +488,7 @@ namespace ttdcapa {
         }
 
         std::unordered_map<uint64_t, ResolvedExport> exports =
-            resolveTraceModuleExports(engine, inspection_cursor);
+            resolveTraceModuleExports(engine);
         size_t exports32 = 0;
         for (auto const& entry : exports) {
             if (!entry.second.is64) ++exports32;
@@ -357,151 +543,141 @@ namespace ttdcapa {
             return false;
         };
 
-        size_t via_jump = 0;       // calls whose target was not the export they reached
-        size_t thread_starts = 0;  // thread-start calls left out
-        size_t unwound = 0;        // recorded calls an exception or longjmp unwound past
-        size_t ambiguous = 0;      // calls through a pointer that landed on a return stub
-        std::unordered_map<uint64_t, bool> return_stub;  // export VA -> isReturnStub, on demand
-
-        std::unordered_map<uint64_t, std::vector<InFlight>> in_flight;
-        uint64_t seq = 0;
-        uint64_t events_seen = 0;
-        size_t strings_at_return = 0;  // strings the entry missed and the return recovered
-        bool limit_hit = false;
-        bool cancelled = false;
+        struct Shard {
+            std::deque<Chunk> chunks;
+            bool in_chunk = false;
+            std::unordered_map<uint64_t, bool> return_stub;  // export VA -> isReturnStub, on demand
+            uint64_t events_seen = 0;
+            size_t thread_starts = 0;      // thread-start calls left out
+            size_t unwound = 0;            // recorded calls an exception or longjmp unwound past
+            size_t strings_at_return = 0;  // strings the entry missed and the return recovered
+        };
+        PerThread<Shard> shards;
+        EntryFilter const entry_filter(exports);
+        std::atomic<uint64_t> recorded{ 0 };
+        std::atomic<bool> limit_hit{ false };
+        std::atomic<bool> out_of_memory{ false };
 
         TTD::Replay::UniqueCursor sweep{ engine->NewCursor() };
 
-        // Records one call, from the export entry it reached. `position` and `fall_through` are
-        // the call instruction's; `regs` are the thread's registers at the export's entry, so
-        // the arguments are read as the API receives them, whatever a thunk in between did.
-        // `ret_slot` is the stack pointer there, which points at the return address.
-        auto record_call = [&](std::unordered_map<uint64_t, ResolvedExport>::const_iterator it,
-                               uint64_t via, TTD::Replay::RegisterContext const& regs,
-                               TTD::Replay::Position const& position, uint64_t fall_through,
-                               uint64_t ret_slot, TTD::Replay::IThreadView const* thread,
-                               uint64_t utid) {
-                if (config.max_calls != 0 && out.process.calls.size() >= config.max_calls) {
-                    // Nothing more can be recorded, and the rest of the replay -- every export
-                    // entry still watched -- would cost as much as the part that was useful.
-                    limit_hit = true;
-                    sweep->InterruptReplay();
-                    return;
-                }
-                if (via != 0) {
-                    ++via_jump;
-                }
+        auto chunk_of = [](Shard& shard, TTD::Replay::IThreadView const* thread) -> Chunk& {
+            if (!shard.in_chunk) {
+                Chunk& chunk = shard.chunks.emplace_back();
+                chunk.utid = static_cast<uint64_t>(thread->GetThreadInfo().UniqueId);
+                chunk.start = thread->GetPosition();
+                shard.in_chunk = true;
+            }
+            return shard.chunks.back();
+        };
 
-                CallRecord rec;
-                rec.tid = utid;
-                rec.seq = seq++;
-                rec.module = it->second.module;
-                rec.api = it->second.api;
-                rec.via = via;
-                rec.position = formatPosition(position);
+        // Captures a call from the export entry it reached: the arguments, into `rec`, and what is
+        // left to read at the return, into `frame`. `regs` are the thread's registers at the
+        // export's entry, so the arguments are read as the API receives them, whatever a thunk in
+        // between did.
+        auto capture_call = [&](ResolvedExport const& target, TTD::Replay::RegisterContext const& regs,
+                                TTD::Replay::IThreadView const* thread, CallRecord& rec, InFlight& frame) {
+            rec.tid = static_cast<uint64_t>(thread->GetThreadInfo().UniqueId);
+            rec.module = target.module;
+            rec.api = target.api;
+            std::vector<PendingOut>& pending = frame.pending;
+            std::vector<uint16_t>& unread_strings = frame.unread_strings;
 
-                // Only a call that reached the export by a jump can have meant another function
-                // folded onto the same code; a direct call names its target itself.
-                if (via != 0) {
-                    auto [stub, fresh] = return_stub.try_emplace(it->first, false);
-                    if (fresh) {
-                        uint8_t code[8] = {};
-                        size_t const got = thread->QueryMemoryBuffer(TTD::GuestAddress{ it->first },
-                                                                     TTD::BufferView{ code, sizeof(code) })
-                                               .Memory.Size;
-                        stub->second = isReturnStub(code, got);
+            auto const* ctx = reinterpret_cast<AMD64_CONTEXT const*>(&regs);
+
+            // The target module's PE header decided this; in a WoW64 trace the
+            // 32-bit and 64-bit halves alternate call by call.
+            CallFrame call_frame;
+            call_frame.arch = target.is64 ? GuestArch::X64 : GuestArch::X86;
+            call_frame.thread = thread;
+            if (call_frame.arch == GuestArch::X64) {
+                call_frame.x64 = ctx;
+            } else {
+                call_frame.x86 = reinterpret_cast<X86_NT5_CONTEXT const*>(&regs);
+            }
+
+                                    win32meta::FuncSig const* sig = win32meta::index().lookup(rec.api);
+            // decodeArgs declines a signature it cannot lay out for this
+            // architecture, in which case the heuristic path below is still
+            // better than parameters read from the wrong offsets.
+            if (sig != nullptr && !sig->unsupported()
+                && decodeArgs(*sig, call_frame, decode_opt, rec.params, pending)) {
+                // We know the real arity, so capture exactly that many arguments
+                // -- no stale RDX/R8/R9 residue masquerading as parameters.
+                rec.args = toCapaArgs(rec.params);
+                rec.metadata = true;
+                // [Out] is deliberately excluded: decodeArgs already deferred every
+                // [Out] pointer above kMinDerefAddr into `pending`, which is the same
+                // threshold as kMinStringAddr, so an [Out] string listed here would be
+                // read a second time at the return by resolvePendingOuts -- from the
+                // same view, at the same position, through the same readAnsiString --
+                // and immediately overwritten with the identical answer. That was 1,103
+                // duplicated string reads of 2,400 on beacon_x6401, and it also made
+                // the count below report those parameters as recoveries this mechanism
+                // was responsible for when the [Out] pass had them covered either way.
+                for (size_t pi = 0; pi < rec.params.size(); ++pi) {
+                    DecodedArg const& p = rec.params[pi];
+                    if (isPlainStringKind(p.kind) && !p.has_str && !p.is_out
+                        && p.raw >= kMinStringAddr) {
+                        unread_strings.push_back(static_cast<uint16_t>(pi));
                     }
-                    if (stub->second) {
-                        rec.ambiguous = true;
-                        ++ambiguous;
-                    }
                 }
+            } else {
+                rec.params.clear();
+                pending.clear();
+                unread_strings.clear();
 
-                auto const* ctx = reinterpret_cast<AMD64_CONTEXT const*>(&regs);
-
-                // The target module's PE header decided this; in a WoW64 trace the
-                // 32-bit and 64-bit halves alternate call by call.
-                CallFrame frame;
-                frame.arch = it->second.is64 ? GuestArch::X64 : GuestArch::X86;
-                frame.thread = thread;
-                if (frame.arch == GuestArch::X64) {
-                    frame.x64 = ctx;
-                } else {
-                    frame.x86 = reinterpret_cast<X86_NT5_CONTEXT const*>(&regs);
-                }
-
-                std::vector<PendingOut> pending;
-                std::vector<uint16_t> unread_strings;
-                win32meta::FuncSig const* sig = win32meta::index().lookup(rec.api);
-                // decodeArgs declines a signature it cannot lay out for this
-                // architecture, in which case the heuristic path below is still
-                // better than parameters read from the wrong offsets.
-                if (sig != nullptr && !sig->unsupported()
-                    && decodeArgs(*sig, frame, decode_opt, rec.params, pending)) {
-                    // We know the real arity, so capture exactly that many arguments
-                    // -- no stale RDX/R8/R9 residue masquerading as parameters.
-                    rec.args = toCapaArgs(rec.params);
-                    rec.metadata = true;
-                    // [Out] is deliberately excluded: decodeArgs already deferred every
-                    // [Out] pointer above kMinDerefAddr into `pending`, which is the same
-                    // threshold as kMinStringAddr, so an [Out] string listed here would be
-                    // read a second time at the return by resolvePendingOuts -- from the
-                    // same view, at the same position, through the same readAnsiString --
-                    // and immediately overwritten with the identical answer. That was 1,103
-                    // duplicated string reads of 2,400 on beacon_x6401, and it also made
-                    // the count below report those parameters as recoveries this mechanism
-                    // was responsible for when the [Out] pass had them covered either way.
-                    for (size_t pi = 0; pi < rec.params.size(); ++pi) {
-                        DecodedArg const& p = rec.params[pi];
-                        if (isPlainStringKind(p.kind) && !p.has_str && !p.is_out
-                            && p.raw >= kMinStringAddr) {
-                            unread_strings.push_back(static_cast<uint16_t>(pi));
+                if (call_frame.arch == GuestArch::X86) {
+                    // Nothing arrives in registers on x86, so the heuristic has to
+                    // read the stack even without --with-stack-args. Four words
+                    // keeps it comparable to the x64 fallback's four registers.
+                    int const words = config.with_stack_args ? 8 : 4;
+                    for (int k = 0; k < words; ++k) {
+                        uint64_t const addr =
+                            static_cast<uint64_t>(call_frame.x86->Esp) + 4 + static_cast<uint64_t>(k) * 4;
+                        uint32_t v = 0;
+                        if (thread->QueryMemoryBuffer(TTD::GuestAddress{ addr },
+                                                      TTD::BufferView{ &v, sizeof(v) })
+                                .Memory.Size == sizeof(v)) {
+                            rec.args.push_back(captureCallArg(thread, v));
                         }
                     }
                 } else {
-                    rec.params.clear();
-                    pending.clear();
-                    unread_strings.clear();
+                    rec.args.push_back(captureCallArg(thread, ctx->Rcx));
+                    rec.args.push_back(captureCallArg(thread, ctx->Rdx));
+                    rec.args.push_back(captureCallArg(thread, ctx->R8));
+                    rec.args.push_back(captureCallArg(thread, ctx->R9));
 
-                    if (frame.arch == GuestArch::X86) {
-                        // Nothing arrives in registers on x86, so the heuristic has to
-                        // read the stack even without --with-stack-args. Four words
-                        // keeps it comparable to the x64 fallback's four registers.
-                        int const words = config.with_stack_args ? 8 : 4;
-                        for (int k = 0; k < words; ++k) {
-                            uint64_t const addr =
-                                static_cast<uint64_t>(frame.x86->Esp) + 4 + static_cast<uint64_t>(k) * 4;
-                            uint32_t v = 0;
-                            if (thread->QueryMemoryBuffer(TTD::GuestAddress{ addr },
+                    if (config.with_stack_args) {  // stack slots past the register arguments
+                        for (int k = 0; k < 4; ++k) {
+                            uint64_t const slot = ctx->Rsp + 0x28 + static_cast<uint64_t>(k) * 8;
+                            uint64_t v = 0;
+                            if (thread->QueryMemoryBuffer(TTD::GuestAddress{ slot },
                                                           TTD::BufferView{ &v, sizeof(v) })
                                     .Memory.Size == sizeof(v)) {
                                 rec.args.push_back(captureCallArg(thread, v));
                             }
                         }
-                    } else {
-                        rec.args.push_back(captureCallArg(thread, ctx->Rcx));
-                        rec.args.push_back(captureCallArg(thread, ctx->Rdx));
-                        rec.args.push_back(captureCallArg(thread, ctx->R8));
-                        rec.args.push_back(captureCallArg(thread, ctx->R9));
-
-                        if (config.with_stack_args) {  // stack slots past the register arguments
-                            for (int k = 0; k < 4; ++k) {
-                                uint64_t const slot = ctx->Rsp + 0x28 + static_cast<uint64_t>(k) * 8;
-                                uint64_t v = 0;
-                                if (thread->QueryMemoryBuffer(TTD::GuestAddress{ slot },
-                                                              TTD::BufferView{ &v, sizeof(v) })
-                                        .Memory.Size == sizeof(v)) {
-                                    rec.args.push_back(captureCallArg(thread, v));
-                                }
-                            }
-                        }
                     }
                 }
+            }
+            frame.arch = call_frame.arch;
+            frame.call = &rec;
+        };
 
-                size_t const idx = out.process.calls.size();
-                in_flight[utid].push_back(InFlight{ fall_through, ret_slot, idx, frame.arch,
-                                                    std::move(pending), std::move(unread_strings) });
-                out.process.calls.push_back(std::move(rec));
+        // A thread starting is not a call the program made; see thread_start_code.
+        auto is_thread_start = [&](uint64_t fall_through, uint64_t va, std::string const& api) {
+            return (from_thread_start(fall_through) && api != "RtlExitUserThread")
+                || std::find(thread_start_entries.begin(), thread_start_entries.end(), va)
+                       != thread_start_entries.end();
+        };
+
+        // The call instruction's side of a record. Only a call that reached the export by a jump
+        // can have meant another function folded onto the same code; a direct call names its
+        // target itself.
+        auto attribute_call = [](CallRecord& rec, ArmedCall const& call, uint64_t va, bool return_stub) {
+            rec.position = formatPosition(call.position);
+            rec.via = call.target != va ? call.target : 0;
+            rec.ambiguous = rec.via != 0 && return_stub;
         };
 
         // What an API call is, and why it is not decided at the call instruction.
@@ -513,7 +689,7 @@ namespace ttdcapa {
         // dispatcher, through which CFG-compiled code calls any function pointer -- so the gap
         // was on every trace, not only a hostile one. Special-casing each route is a treadmill.
         //
-        // Instead, every export entry carries an execute watchpoint, and a call is *the first
+        // Instead, execution of every export's entry is watched, and a call is *the first
         // export entry a thread reaches after a `call`, before that thread's next call or
         // return, with that call's return address on top of the stack*. However the caller
         // got there, the API's first instruction runs; the return-address check is what keeps
@@ -522,112 +698,45 @@ namespace ttdcapa {
         // (fwbase!FwAlloc into firewallapi!FwAlloc), and some exports are labels in the middle
         // of another function. On wmplayer this agrees exactly with WinDbg's TTD.Calls for every
         // function checked.
-        struct ArmedCall {
-            TTD::Replay::Position position{};
-            uint64_t fall_through = 0;
-            uint64_t target = 0;
-        };
-        std::unordered_map<uint64_t, ArmedCall> armed;  // per thread, at most one
-
         auto on_call_return = [&](TTD::GuestAddress target, TTD::GuestAddress fall_through,
                                   TTD::Replay::IThreadView const* thread) noexcept {
-            bool const is_call = (static_cast<uint64_t>(fall_through) != 0);
-            uint64_t const utid = static_cast<uint64_t>(thread->GetThreadInfo().UniqueId);
-            ++events_seen;
+            try {
+                Shard& shard = shards.local();
+                Chunk& chunk = chunk_of(shard, thread);
+                ++shard.events_seen;
+                chunk.event_seen = true;
 
-            if (config.cancelled && (events_seen % kCancelPollInterval) == 0 && config.cancelled()) {
-                cancelled = true;
-                sweep->InterruptReplay();
-                return;
-            }
-
-            // Any call or return ends the window in which an export entry can belong to the
-            // previous call; a call opens the next one.
-            if (is_call) {
-                armed[utid] = ArmedCall{ thread->GetPosition(), static_cast<uint64_t>(fall_through),
-                                         static_cast<uint64_t>(target) };
-            } else {
-                armed.erase(utid);
-                // Log the most recent call on this thread as returned, capturing its return value.
-                auto it = in_flight.find(utid);
-                if (it != in_flight.end() && !it->second.empty()) {
-                    // Which slot the return address is being popped from. The callback can
-                    // stand before the `ret` or after it; after it, the program counter is
-                    // already the return address and the slot is one word below the stack.
-                    uint64_t const pc = static_cast<uint64_t>(thread->GetProgramCounter());
-                    uint64_t const sp = static_cast<uint64_t>(thread->GetStackPointer());
-                    auto slot_for = [&](InFlight const& f) {
-                        return pc == static_cast<uint64_t>(target)
-                            ? sp - (f.arch == GuestArch::X64 ? 8 : 4) : sp;
-                    };
-                    auto matches = [&](InFlight const& f) {
-                        return f.ret_addr == static_cast<uint64_t>(target) && f.ret_slot == slot_for(f);
-                    };
-                    std::vector<InFlight>& stack = it->second;
-                    if (!matches(stack.back()) && stack.back().ret_slot < slot_for(stack.back())) {
-                        // The top call's frame lies below this return's: if a call further
-                        // down is the one returning, everything above it was unwound. Search
-                        // only then -- a return from an unrecorded function, the common case,
-                        // costs one comparison. Matching a specific call rather than popping
-                        // every frame below the stack pointer keeps a switch to another stack
-                        // (a fiber) from discarding calls that are still running.
-                        for (size_t k = stack.size() - 1; k-- > 0;) {
-                            if (matches(stack[k])) {
-                                unwound += stack.size() - 1 - k;
-                                stack.resize(k + 1);
-                                break;
-                            }
-                        }
-                    }
-                    InFlight& top = stack.back();
-                    if (matches(top)) {
-                        CallRecord& call = out.process.calls[top.call_index];
-                        call.ret = thread->GetBasicReturnValue();
-                        call.has_ret = true;
-                        // We are standing at the return, which is where the out-param
-                        // pass below reads from. Write down where that is: a consumer
-                        // then has the call's whole interval and can tell a nested
-                        // call from a neighbouring one exactly, rather than guessing
-                        // from a step threshold and silently dropping real events on
-                        // a busy thread.
-                        call.return_position = formatPosition(thread->GetPosition());
-                        // Free of charge: we are already here, on the right thread,
-                        // with a view that has since watched the callee read the string.
-                        bool strings_gained = false;
-                        for (uint16_t pi : top.unread_strings) {
-                            if (pi < call.params.size()
-                                && recoverString(thread, decode_opt, call.params[pi],
-                                                 /*accept_truncated=*/false)) {
-                                // Deliberately not marked from_return, although this read
-                                // happens at the return. That flag exists so a consumer can
-                                // tell a pre-call value from a post-call one, and every
-                                // parameter reaching here is [In]: the callee does not write
-                                // it, so the bytes are the caller's input and describe the
-                                // moment of the call. Reading them later is how we recovered
-                                // the value, not when it became true. Marking them would put
-                                // an '@ret' on every recovered string argument in the
-                                // timeline and read as "this was an output".
-                                strings_gained = true;
-                                ++strings_at_return;
-                            }
-                        }
-                        if (strings_gained && top.pending.empty()) {
-                            call.args = toCapaArgs(call.params);
-                        }
-                        if (!top.pending.empty()) {
-                            // The payoff of a time-travel trace: [Out] parameters can be
-                            // rendered filled in, which a live debugger can't easily do.
-                            // Pointer width has to match the entry pass, so carry the
-                            // architecture over rather than re-deriving it here.
-                            CallFrame ret_frame;
-                            ret_frame.arch = top.arch;
-                            ret_frame.thread = thread;
-                            resolvePendingOuts(top.pending, ret_frame, decode_opt, call.params);
-                            call.args = toCapaArgs(call.params);
-                        }
-                        it->second.pop_back();
-                    }
+                // Any call or return ends the window in which an export entry can belong to the
+                // previous call; a call opens the next one.
+                chunk.armed = static_cast<uint64_t>(fall_through) != 0;
+                uint64_t const sp = static_cast<uint64_t>(thread->GetStackPointer());
+                if (chunk.armed) {
+                    chunk.call = ArmedCall{ thread->GetPosition(), static_cast<uint64_t>(fall_through),
+                                            static_cast<uint64_t>(target) };
+                    chunk.stackAt(sp);
+                    return;
                 }
+
+                Return const ret{ static_cast<uint64_t>(target),
+                                  static_cast<uint64_t>(thread->GetProgramCounter()), sp };
+                bool const reaches_back = chunk.reachesBack(sp);
+                if (unwindTo(chunk.in_flight, ret, shard.unwound)) {
+                    InFlight const& frame = chunk.in_flight.back();
+                    frame.call->ret = thread->GetBasicReturnValue();
+                    frame.call->has_ret = true;
+                    // Write down where the call returned: a consumer then has its whole interval
+                    // and can tell a nested call from a neighbouring one exactly, rather than
+                    // guessing from a step threshold and silently dropping real events on a busy
+                    // thread.
+                    frame.call->return_position = formatPosition(thread->GetPosition());
+                    shard.strings_at_return += readAtReturn(frame, thread, decode_opt);
+                    chunk.in_flight.pop_back();
+                } else if (reaches_back) {
+                    chunk.returns.push_back({ ret, thread->GetPosition(), thread->GetBasicReturnValue(), chunk.order++ });
+                }
+            } catch (...) {
+                out_of_memory = true;
+                sweep->InterruptReplay();
             }
         };
 
@@ -636,71 +745,305 @@ namespace ttdcapa {
             if (watchpoint.AccessType != TTD::Replay::DataAccessType::Execute) {
                 return false;
             }
-            uint64_t const utid = static_cast<uint64_t>(thread->GetThreadInfo().UniqueId);
-            auto const call = armed.find(utid);
-            if (call == armed.end()) {
-                return false;  // reached by a jump, not a call
+            try {
+                // This runs for every instruction of every module with exports. Outside the short
+                // window after a call an export can only be reached by a jump, and inside it most
+                // instructions are no export's entry; both have to be settled at once.
+                Shard& shard = shards.local();
+                if (shard.in_chunk && !shard.chunks.back().armed && shard.chunks.back().event_seen) {
+                    return false;
+                }
+                uint64_t const va = static_cast<uint64_t>(watchpoint.Address);
+                if (!entry_filter.mayContain(va)) {
+                    return false;
+                }
+                Chunk& chunk = chunk_of(shard, thread);
+                auto const it = exports.find(va);
+                if (it == exports.end()) {
+                    return false;
+                }
+                TTD::Replay::RegisterContext const regs = thread->GetCrossPlatformContext();
+                bool const is64 = it->second.is64;
+                uint64_t const sp = is64 ? reinterpret_cast<AMD64_CONTEXT const*>(&regs)->Rsp
+                                         : reinterpret_cast<X86_NT5_CONTEXT const*>(&regs)->Esp;
+                size_t const width = is64 ? 8 : 4;
+                uint64_t ret = 0;
+                if (thread->QueryMemoryBuffer(TTD::GuestAddress{ sp }, TTD::BufferView{ &ret, width })
+                        .Memory.Size != width
+                    || (chunk.armed && ret != chunk.call.fall_through)) {
+                    return false;  // the stack moved since the call: not the called function's entry
+                }
+
+                auto is_stub = [&] {
+                    auto [stub, fresh] = shard.return_stub.try_emplace(va, false);
+                    if (fresh) {
+                        uint8_t code[8] = {};
+                        size_t const got = thread->QueryMemoryBuffer(TTD::GuestAddress{ va },
+                                                                     TTD::BufferView{ code, sizeof(code) })
+                                               .Memory.Size;
+                        stub->second = isReturnStub(code, got);
+                    }
+                    return stub->second;
+                };
+
+                if (!chunk.armed) {
+                    chunk.stackAt(sp);
+                    Chunk::EarlyEntry& early = chunk.early.emplace_back();
+                    early.va = va;
+                    early.return_stub = is_stub();
+                    early.frame.ret_addr = ret;
+                    early.frame.ret_slot = sp;
+                    capture_call(it->second, regs, thread, early.record, early.frame);
+                    return false;
+                }
+
+                chunk.armed = false;
+                if (is_thread_start(ret, va, it->second.api)) {
+                    ++shard.thread_starts;
+                    return false;
+                }
+                if (config.max_calls != 0 && recorded++ >= config.max_calls) {
+                    // Nothing more can be recorded, and the rest of the replay would cost as much as
+                    // the part that was useful.
+                    limit_hit = true;
+                    sweep->InterruptReplay();
+                    return false;
+                }
+
+                SweptCall& swept = chunk.calls.emplace_back();
+                swept.position = chunk.call.position;
+                attribute_call(swept.record, chunk.call, va, chunk.call.target != va && is_stub());
+                InFlight frame;
+                frame.ret_addr = ret;
+                frame.ret_slot = sp;
+                frame.order = chunk.order++;
+                capture_call(it->second, regs, thread, swept.record, frame);
+                chunk.in_flight.push_back(std::move(frame));
+            } catch (...) {
+                out_of_memory = true;
+                sweep->InterruptReplay();
             }
-            uint64_t const va = static_cast<uint64_t>(watchpoint.Address);
-            auto const it = exports.find(va);
-            if (it == exports.end()) {
-                return false;
-            }
-            TTD::Replay::RegisterContext const regs = thread->GetCrossPlatformContext();
-            uint64_t sp = 0;
-            size_t width = 0;
-            if (it->second.is64) {
-                sp = reinterpret_cast<AMD64_CONTEXT const*>(&regs)->Rsp;
-                width = 8;
-            } else {
-                sp = reinterpret_cast<X86_NT5_CONTEXT const*>(&regs)->Esp;
-                width = 4;
-            }
-            uint64_t ret = 0;
-            if (thread->QueryMemoryBuffer(TTD::GuestAddress{ sp }, TTD::BufferView{ &ret, width })
-                    .Memory.Size != width
-                || ret != call->second.fall_through) {
-                return false;  // the stack moved since the call: not the called function's entry
-            }
-            ArmedCall const armedCall = call->second;
-            armed.erase(call);
-            if ((from_thread_start(armedCall.fall_through) && it->second.api != "RtlExitUserThread")
-                || std::find(thread_start_entries.begin(), thread_start_entries.end(), va)
-                       != thread_start_entries.end()) {
-                ++thread_starts;
-                return false;
-            }
-            record_call(it, armedCall.target != va ? armedCall.target : 0, regs,
-                        armedCall.position, armedCall.fall_through, sp, thread, utid);
             return false;  // observe only
         };
 
-        size_t watched = 0;
-        for (auto const& entry : exports) {
-            if (sweep->AddMemoryWatchpoint(TTD::Replay::MemoryWatchpointData{
-                    .Address = TTD::GuestAddress{ entry.first },
-                    .Size = 1,
-                    .AccessMask = TTD::Replay::DataAccessMask::Execute,
-                })) {
-                ++watched;
+        auto on_chunk_end = [&]() noexcept {
+            try {
+                shards.local().in_chunk = false;
+            } catch (...) {
+                out_of_memory = true;
+            }
+        };
+
+        // One watchpoint per module, not per export. The engine's cost goes up steeply with the
+        // number of ranges -- tens of thousands of them took it 2 to 4 times as long as a couple of
+        // dozen -- so it is cheaper to be called for every instruction in those modules and turn
+        // nearly all of them away on the first test in on_entry.
+        std::vector<std::pair<uint64_t, uint64_t>> watched;  // [lo, hi), sorted, never overlapping
+        {
+            std::vector<std::pair<uint64_t, uint64_t>> images;
+            TTD::Replay::ModuleLoadedEvent const* loads = engine->GetModuleLoadedEventList();
+            for (size_t i = 0; i < engine->GetModuleLoadedEventCount(); ++i) {
+                uint64_t const lo = static_cast<uint64_t>(loads[i].pModule->Address);
+                images.emplace_back(lo, lo + loads[i].pModule->Size);
+            }
+            std::sort(images.begin(), images.end());
+
+            std::vector<uint64_t> entries;
+            entries.reserve(exports.size());
+            for (auto const& entry : exports) {
+                entries.push_back(entry.first);
+            }
+            std::sort(entries.begin(), entries.end());
+            for (uint64_t const va : entries) {
+                if (!watched.empty() && va < watched.back().second) {
+                    continue;
+                }
+                auto image = std::upper_bound(images.begin(), images.end(), std::make_pair(va, ~0ull));
+                std::pair<uint64_t, uint64_t> range{ va, va + 1 };  // an export outside its own image
+                if (image != images.begin() && va < std::prev(image)->second) {
+                    range = *std::prev(image);
+                }
+                if (!watched.empty()) {
+                    range.first = (std::max)(range.first, watched.back().second);
+                }
+                watched.push_back(range);
             }
         }
-        if (watched != exports.size()) {
-            // Silent loss here would read exactly like a quiet trace, so say it.
-            log::err() << "[!] The engine accepted " << watched << " of " << exports.size()
-                       << " export entry watchpoints; calls to the rest are not recorded\n";
+        for (auto const& [lo, hi] : watched) {
+            if (!sweep->AddMemoryWatchpoint(TTD::Replay::MemoryWatchpointData{
+                    .Address = TTD::GuestAddress{ lo },
+                    .Size = hi - lo,
+                    .AccessMask = TTD::Replay::DataAccessMask::Execute,
+                })) {
+                // Silent loss here would read exactly like a quiet trace, so say it.
+                log::err() << "[!] The engine refused a watchpoint on the module at 0x" << std::hex << lo
+                           << std::dec << "; calls into it are not recorded\n";
+            }
         }
         sweep->SetMemoryWatchpointCallback(on_entry);
         sweep->SetEventMask(TTD::Replay::EventMask::MemoryWatchpoint);
         sweep->SetCallReturnCallback(on_call_return);
+        sweep->SetThreadContinuityBreakCallback(on_chunk_end);
+        log::dbg() << "[+] Beginning execution sweep...\n";
         // Without ReplayAllSegmentsWithoutFiltering the engine only replays segments it
         // thinks can hit an event, and a call/return callback alone doesn't qualify --
-        // the sweep then completes instantly having seen nothing.
-        sweep->SetReplayFlags(TTD::Replay::ReplayFlags::ReplaySegmentsSequentially |
-                              TTD::Replay::ReplayFlags::ReplayAllSegmentsWithoutFiltering);
-        sweep->SetPosition(TTD::Replay::Position::Min);
-        log::dbg() << "[+] Beginning execution sweep...\n";
-        sweep->ReplayForward();
+        // the sweep then completes instantly having seen nothing. "The first N calls" is a
+        // question about order, so only a limit makes the replay sequential.
+        bool const cancelled = !replayWholeTrace(
+            sweep.get(), config.cancelled,
+            TTD::Replay::ReplayFlags::ReplayAllSegmentsWithoutFiltering
+                | (config.max_calls != 0 ? TTD::Replay::ReplayFlags::ReplaySegmentsSequentially
+                                         : TTD::Replay::ReplayFlags::None));
+        if (out_of_memory) {
+            throw std::bad_alloc();
+        }
+
+        uint64_t events_seen = 0;
+        size_t thread_starts = 0;
+        size_t unwound = 0;
+        size_t strings_at_return = 0;
+        std::map<uint64_t, std::vector<Chunk*>> chunks_by_thread;
+        shards.each([&](Shard& shard) {
+            events_seen += shard.events_seen;
+            thread_starts += shard.thread_starts;
+            unwound += shard.unwound;
+            strings_at_return += shard.strings_at_return;
+            for (Chunk& chunk : shard.chunks) {
+                chunks_by_thread[chunk.utid].push_back(&chunk);
+            }
+        });
+
+        // Join the calls that straddle chunks: walk each guest thread's chunks in order, with the
+        // calls still in flight carried from one to the next.
+        struct LateReturn {
+            InFlight frame;
+            TTD::Replay::Position position{};
+            Chunk const* chunk = nullptr;
+        };
+        std::vector<LateReturn> late;  // each chunk's together, in order
+        for (auto& [utid, chunks] : chunks_by_thread) {
+            std::sort(chunks.begin(), chunks.end(), [](Chunk const* a, Chunk const* b) { return a->start < b->start; });
+            std::vector<InFlight> in_flight;
+            ArmedCall const* armed = nullptr;
+            for (Chunk* chunk : chunks) {
+                if (armed != nullptr) {
+                    for (Chunk::EarlyEntry& early : chunk->early) {
+                        if (early.frame.ret_addr != armed->fall_through) {
+                            continue;
+                        }
+                        if (is_thread_start(early.frame.ret_addr, early.va, early.record.api)) {
+                            ++thread_starts;
+                        } else {
+                            SweptCall& swept = chunk->calls.emplace_back(SweptCall{ armed->position, std::move(early.record) });
+                            attribute_call(swept.record, *armed, early.va, early.return_stub);
+                            early.frame.call = &swept.record;
+                            in_flight.push_back(std::move(early.frame));
+                        }
+                        armed = nullptr;
+                        break;
+                    }
+                }
+                if (chunk->event_seen) {
+                    armed = nullptr;
+                }
+                if (chunk->armed) {
+                    armed = &chunk->call;
+                }
+
+                auto next = chunk->in_flight.begin();
+                for (Chunk::BoundaryReturn const& boundary : chunk->returns) {
+                    for (; next != chunk->in_flight.end() && next->order < boundary.order; ++next) {
+                        in_flight.push_back(std::move(*next));
+                    }
+                    if (!unwindTo(in_flight, boundary.ret, unwound)) {
+                        continue;
+                    }
+                    InFlight frame = std::move(in_flight.back());
+                    in_flight.pop_back();
+                    frame.call->ret = boundary.value;
+                    frame.call->has_ret = true;
+                    frame.call->return_position = formatPosition(boundary.position);
+                    if (!frame.pending.empty() || !frame.unread_strings.empty()) {
+                        late.push_back({ std::move(frame), boundary.position, chunk });
+                    }
+                }
+                std::move(next, chunk->in_flight.end(), std::back_inserter(in_flight));
+            }
+        }
+
+        // What those returned still has to be read, which takes going back: the pointers were in
+        // another chunk when the replay stood at the return. A thread view knows what its thread
+        // has touched since the chunk began, and a cursor that seeks to the return knows less, so
+        // this replays the chunk up to there and reads where the sweep would have.
+        if (!late.empty() && !cancelled) {
+            std::vector<size_t> groups;  // index of each chunk's first
+            for (size_t i = 0; i < late.size(); ++i) {
+                if (i == 0 || late[i].chunk != late[i - 1].chunk) {
+                    groups.push_back(i);
+                }
+            }
+            std::atomic<size_t> strings{ 0 };
+            forEachParallel(groups.size(), {}, [&]() -> std::function<void(size_t)> {
+                auto cursor = std::make_shared<TTD::Replay::UniqueCursor>(engine->NewCursor());
+                return [&, cursor](size_t group) {
+                    size_t next = groups[group];
+                    size_t const last = group + 1 < groups.size() ? groups[group + 1] : late.size();
+                    auto on_return = [&](TTD::GuestAddress, TTD::GuestAddress fall_through,
+                                         TTD::Replay::IThreadView const* thread) noexcept {
+                        if (next == last || static_cast<uint64_t>(fall_through) != 0
+                            || thread->GetPosition() != late[next].position) {
+                            return;
+                        }
+                        try {
+                            strings += readAtReturn(late[next].frame, thread, decode_opt);
+                        } catch (...) {
+                            out_of_memory = true;
+                        }
+                        if (++next == last) {
+                            (*cursor)->InterruptReplay();
+                        }
+                    };
+                    (*cursor)->SetCallReturnCallback(on_return);
+                    (*cursor)->SetReplayFlags(TTD::Replay::ReplayFlags::ReplayOnlyCurrentThread
+                                              | TTD::Replay::ReplayFlags::ReplaySegmentsSequentially
+                                              | TTD::Replay::ReplayFlags::ReplayAllSegmentsWithoutFiltering);
+                    (*cursor)->SetPositionOnThread(
+                        static_cast<TTD::Replay::UniqueThreadId>(late[next].chunk->utid), late[next].chunk->start);
+                    (*cursor)->ReplayForward();
+                    (*cursor)->SetCallReturnCallback(nullptr, 0);
+                };
+            });
+            if (out_of_memory) {
+                throw std::bad_alloc();
+            }
+            strings_at_return += strings;
+            log::dbg() << "[+] Read the results of " << late.size() << " call(s) that spanned replay chunks\n";
+        }
+
+        std::vector<SweptCall*> ordered;
+        shards.each([&](Shard& shard) {
+            for (Chunk& chunk : shard.chunks) {
+                for (SweptCall& swept : chunk.calls) {
+                    ordered.push_back(&swept);
+                }
+            }
+        });
+        std::sort(ordered.begin(), ordered.end(), [](SweptCall const* a, SweptCall const* b) {
+            return a->position != b->position ? a->position < b->position : a->record.tid < b->record.tid;
+        });
+        if (config.max_calls != 0 && ordered.size() > config.max_calls) {
+            ordered.resize(static_cast<size_t>(config.max_calls));
+        }
+
+        size_t via_jump = 0;   // calls whose target was not the export they reached
+        size_t ambiguous = 0;  // calls through a pointer that landed on a return stub
+        out.process.calls.reserve(out.process.calls.size() + ordered.size());
+        for (SweptCall* swept : ordered) {
+            CallRecord& rec = out.process.calls.emplace_back(std::move(swept->record));
+            rec.seq = out.process.calls.size() - 1;
+            via_jump += rec.via != 0;
+            ambiguous += rec.ambiguous;
+        }
 
         if (cancelled) {
             log::err() << "[!] Sweep cancelled after " << out.process.calls.size() << " call(s)\n";

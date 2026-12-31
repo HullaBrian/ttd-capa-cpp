@@ -630,11 +630,11 @@ namespace ttdcapa {
     }
 
     void resolvePendingOuts(const std::vector<PendingOut>& pending,
-                            const CallFrame& frame,
+                            MemorySource const& src,
+                            GuestArch arch,
                             const DecodeOptions& opt,
                             std::vector<DecodedArg>& args) {
-        const uint16_t pointerSize = frame.pointerSize();
-        MemorySource const src{ frame.thread };
+        const uint16_t pointerSize = arch == GuestArch::X64 ? 8 : 4;
 
         // Scalars first: a buffer's real length is usually itself an [Out] scalar
         // (ReadFile's lpNumberOfBytesRead), so it has to be resolved before the
