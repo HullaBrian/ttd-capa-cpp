@@ -293,7 +293,7 @@ TTDCAPA_API void TTDCAPA_CALL ttdcapa_string_free(ttdcapa_string* string);
 /* TTDCAPA_ABI_VERSION as compiled into the library. */
 TTDCAPA_API uint32_t TTDCAPA_CALL ttdcapa_abi_version(void);
 
-/* Human-readable library version, e.g. "ttd-capa 0.2.0". Static storage; do not free. */
+/* Human-readable library version, e.g. "ttd-capa 0.2.1". Static storage; do not free. */
 TTDCAPA_API const char* TTDCAPA_CALL ttdcapa_version_string(void);
 
 /* Human-readable form of a status. Static storage; do not free. */
